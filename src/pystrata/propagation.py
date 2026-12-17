@@ -26,16 +26,33 @@ try:
     HAS_NUMBA = True
 except ImportError:
     HAS_NUMBA = False
+import contextlib
+import copy
+import os
+import warnings
+from concurrent.futures import ProcessPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures.process import BrokenProcessPool
+
 import numpy as np
 import numpy.typing as npt
 import pykooh
 from scipy.optimize import minimize
+import pyrvt
 
-from .motion import GRAVITY, Motion, WaveField
-from .site import Layer, Location, Profile
-
+from .motion import (
+    DEFAULT_KAPPA_FREQS,
+    GRAVITY,
+    Motion,
+    WaveField,
+    _compute_fourier_spectrum,
+    Motion_Collection
+)
+from .site import Layer, Location, Profile, Profile_Collection
+from .output import _fit_kappa, Output, OutputCollection
 
 class AbstractCalculator:
+    _iterative = False
+
     def __init__(self):
         self._loc_input: None | Location = None
         self._motion: None | Motion = None
@@ -53,9 +70,10 @@ class AbstractCalculator:
         self._profile = profile
         self._loc_input = loc_input
 
-        if reset_layers:
-            # Set initial properties
-            for layer in profile:
+        for layer in profile:
+            layer.set_iterative(self._iterative)
+            if reset_layers:
+                # Set initial properties
                 layer.reset()
                 if layer.strain is None:
                     layer.strain = 0.0
@@ -73,7 +91,7 @@ class AbstractCalculator:
         return self._loc_input
 
 
-@numba.jit(nopython=True)
+@numba.jit(nopython=True, cache=True)
 def _my_trapz_impl(thickness, prop, depth_max):
     total = 0
     depth = 0
@@ -558,14 +576,13 @@ class QuarterWaveLenCalculator(AbstractCalculator):
 class LinearElasticCalculator(AbstractCalculator):
     """Class for performing linear elastic site response."""
 
-    name = "LE"
-
-    def __init__(self):
+    def __init__(self,
+                 description: str|None=None,):
         super().__init__()
-
         self._waves_a = np.array([])
         self._waves_b = np.array([])
         self._wave_nums = np.array([])
+        self._description = description
 
     def __call__(
         self,
@@ -592,6 +609,18 @@ class LinearElasticCalculator(AbstractCalculator):
 
         self._calc_waves(motion.angular_freqs, profile)
 
+        # Compute the maximum strain within the profile.
+        for index, layer in enumerate(profile[:-1]):
+            loc_layer = Location(index, layer, "within", layer.thickness / 2)
+            layer.strain_max = self._calc_strain_max(loc_input, loc_layer, motion)
+
+    @property
+    def name(self):
+        if self._description == None:
+            return "LE"
+        else:
+            return self._description
+        
     def _calc_waves(self, angular_freqs, profile):
         """Compute the wave numbers and amplitudes (up- and down-going).
 
@@ -720,15 +749,27 @@ class LinearElasticCalculator(AbstractCalculator):
             lin.wave_field.value,
             GRAVITY,
         )
-
+    
+    def _calc_strain_max(self, loc_input, loc_layer, motion, *args):
+        """Compute the effective strain at the center of a layer."""
+        return motion.calc_peak(self.calc_strain_tf(loc_input, loc_layer))
 
 class EquivalentLinearCalculator(LinearElasticCalculator):
     """Class for performing equivalent-linear elastic site response."""
 
-    name = "EQL"
+    _iterative = True
 
     def __init__(
-        self, strain_ratio=0.65, tolerance=0.01, max_iterations=15, strain_limit=0.05
+        self, 
+        description: str|None=None,
+        strain_ratio=0.65, 
+        tolerance=1.0, 
+        max_iterations=15, 
+        error_type = 'Relative',
+        iterative_params = None,
+        strain_limit: float | None = 0.05,
+        save_iteration = False,
+        iteration_output: None | OutputCollection = None,
     ):
         """Initialize the class.
 
@@ -749,11 +790,17 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
             Limit of strain in calculations. If this strain is exceed, the
             iterative calculation is ended.
         """
-        super().__init__()
+        super().__init__(description = description)
         self._strain_ratio = strain_ratio
         self._tolerance = tolerance
         self._max_iterations = max_iterations
+        self._error_type = error_type
         self._strain_limit = strain_limit
+        self._save_iteration = save_iteration
+        self._iteration_output = iteration_output
+        self._iteration_errors = []
+        self._description = description
+        self._iterative_parameter = iterative_params
 
     def __call__(
         self,
@@ -786,6 +833,7 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
         # The iteration at which strains were last limited
         limited_iter = -2
         limited_strains = False
+        self._iteration_errors = []
 
         while iteration < self.max_iterations:
             limited_strains = False
@@ -794,17 +842,40 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
             for index, layer in enumerate(profile[:-1]):
                 loc_layer = Location(index, layer, "within", layer.thickness / 2)
 
-                # Compute the representative strain(s) within the layer. FDM
-                #  will provide a vector of strains.
-                strain = self._calc_strain(loc_input, loc_layer, motion)
+                # Compute the maximum strain, then the representative strain(s)
+                # within the layer. FDM will provide a vector of strains.
+                layer.strain_max = self._calc_strain_max(loc_input, loc_layer, motion)
+                strain = self._calc_strain(
+                    loc_input, loc_layer, motion, layer.strain_max
+                )
                 if self._strain_limit and np.any(strain > self._strain_limit):
                     limited_strains = True
                     strain = np.minimum(strain, self._strain_limit)
+                layer.freqs = motion.freqs
                 layer.strain = strain
 
-            # Maximum error (damping and shear modulus) over all layers
-            max_error = max(profile.max_error)
-            if max_error < self.tolerance:
+            # Maximum error over all layers
+            if self._iterative_parameter == 'peak strain':
+                max_error = max(profile.peak_strain_max_error[:-1])  # half-space is not iterated
+            else:
+                max_error = max(profile.max_error(error_type=self._error_type,
+                                iterative_parameter=self._iterative_parameter))
+
+            self._iteration_errors.append(max_error)
+            
+            if self._save_iteration and self._iteration_output is not None:
+                # Tuple names become MultiIndex columns in to_dataframe()
+                self._iteration_output(
+                    self,
+                    name=(
+                        motion.description,
+                        profile.description,
+                        self.name,
+                        iteration + 1,
+                    ),
+                )
+
+            if max_error < self.tolerance and iteration >= 1:
                 break
 
             # Break, if the strains were limited the last two iterations.
@@ -816,11 +887,6 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
 
             iteration += 1
 
-        # Compute the maximum strain within the profile.
-        for index, layer in enumerate(profile[:-1]):
-            loc_layer = Location(index, layer, "within", layer.thickness / 2)
-            layer.strain_max = self._calc_strain_max(loc_input, loc_layer, motion)
-
     def _estimate_strains(self):
         """Compute an estimate of the strains."""
         # Estimate the strain based on the PGV and shear-wave velocity
@@ -829,6 +895,13 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
             # PGV in units of cm/sec
             layer.strain = (self._motion.pgv / 100) / layer.initial_shear_vel
 
+    @property
+    def name(self):
+        if self._description == None:
+            return "EQL"
+        else:
+            return self._description
+        
     @property
     def strain_ratio(self):
         return self._strain_ratio
@@ -844,6 +917,15 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
     @property
     def strain_limit(self):
         return self._strain_limit
+
+    @property
+    def iteration_output(self):
+        return self._iteration_output
+
+    @property
+    def iteration_errors(self):
+        """Maximum error over all layers at each iteration."""
+        return np.array(self._iteration_errors)
 
     @classmethod
     def calc_strain_ratio(cls, mag):
@@ -869,9 +951,8 @@ class EquivalentLinearCalculator(LinearElasticCalculator):
         """
         return (mag - 1) / 10
 
-    def _calc_strain(self, loc_input, loc_layer, motion, *args):
+    def _calc_strain(self, loc_input, loc_layer, motion, strain_max):
         """Compute the strain used for iterations of material properties."""
-        strain_max = self._calc_strain_max(loc_input, loc_layer, motion, *args)
         return self.strain_ratio * strain_max
 
     def _calc_strain_max(self, loc_input, loc_layer, motion, *args):
@@ -911,34 +992,166 @@ class FrequencyDependentEqlCalculator(EquivalentLinearCalculator):
         Limit of strain in calculations. If this strain is exceed, the
         iterative calculation is ended.
 
+    freq_shift: float, default=1.0
+        frequency-shift parameter (eta >= 1). The strain at frequency f is
+        taken from the normalized strain spectrum at f / eta, which stretches
+        the strain spectrum toward higher frequencies and delays the elastic
+        recovery. A value of 1 gives the unshifted spectrum and large values
+        approach the frequency-independent EQL behavior. Calibrated against
+        KiK-net nonlinearity indices for `ko:20`, an optimal value of about
+        2.15 was found [2]_.
+
     References
     ----------
     .. [1] Kausel, E., & Assimaki, D. (2002). Seismic simulation of inelastic
         soils via frequency-dependent moduli and damping. Journal of
         Engineering Mechanics, 128(1), 34-47.
+    .. [2] Kottke, A. (2025). Frequency-Dependent Nonlinear Site Response:
+        KiK-net Characterization and Calibration of the FDM-KO Model.
     """
 
     def __init__(
         self,
+        description: str|None=None,
         method: str = "ka02",
         strain_ratio: float = 0.65,
-        tolerance: float = 0.01,
+        tolerance: float = 1.0,
         max_iterations: int = 15,
-        strain_limit: float = 0.05,
+        error_type = 'Relative',
+        iterative_params = None,
+        strain_limit: float | None = 0.05,
+        freq_shift: float = 1.0,
+        save_iteration = False,
+        iteration_output: None | OutputCollection = None
     ):
         """Initialize the class."""
-        super().__init__(strain_ratio, tolerance, max_iterations, strain_limit)
+        super().__init__(description=description,
+                         strain_ratio=strain_ratio, 
+                         tolerance = tolerance, 
+                         max_iterations = max_iterations, 
+                         error_type=error_type,
+                         iterative_params=iterative_params,
+                         strain_limit = strain_limit,
+                         save_iteration = save_iteration,
+                         iteration_output = iteration_output)
+
+        if freq_shift < 1:
+            raise ValueError("freq_shift must be greater than or equal to 1.")
 
         self._method = method
+        self._freq_shift = freq_shift
         self._smoother = None
+        self._description = description
+
+
+    def __call__(
+        self,
+        motion: Motion,
+        profile: Profile,
+        loc_input: Location,
+        reset_layers=True,
+        **kwds,
+    ):
+        """Perform the wave propagation.
+
+        Parameters
+        ----------
+        motion: :class:`~.base.motion.Motion`
+            Input motion.
+
+        profile: :class:`~.base.site.Profile`
+            Site profile.
+
+        loc_input: :class:`~.base.site.Location`
+            Location of the input motion.
+        """
+        LinearElasticCalculator.__call__(self,
+                                         motion, 
+                                         profile, 
+                                         loc_input, 
+                                         reset_layers=reset_layers, 
+                                         **kwds)
+
+        if reset_layers:
+            # Use the previously established layer strains
+            self._estimate_strains()
+
+        iteration = 0
+        # The iteration at which strains were last limited
+        limited_iter = -2
+        limited_strains = False
+        self._iteration_errors = []
+
+        while iteration < self.max_iterations:
+            limited_strains = False
+            self._calc_waves(motion.angular_freqs, profile)
+
+            for index, layer in enumerate(profile[:-1]):
+                loc_layer = Location(index, layer, "within", layer.thickness / 2)
+
+                # Compute the maximum strain, then the representative strain(s)
+                # within the layer. FDM will provide a vector of strains.
+                layer.strain_max = self._calc_strain_max(loc_input, loc_layer, motion)
+                strain,unsmoothed_strain = self._calc_strain(
+                    loc_input, loc_layer, motion, layer.strain_max
+                )
+                if self._strain_limit and np.any(strain > self._strain_limit):
+                    limited_strains = True
+                    strain = np.minimum(strain, self._strain_limit)
+                layer.freqs = motion.freqs
+                layer.strain = strain
+                layer.unsmoothed_strain = unsmoothed_strain
+
+            # Maximum error (damping and shear modulus) over all layers
+            if self._iterative_parameter == 'peak strain':
+                max_error = max(profile.peak_strain_max_error[:-1])  # half-space is not iterated
+            else:
+                max_error = max(profile.max_error(error_type=self._error_type,
+                                iterative_parameter=self._iterative_parameter))
+
+            self._iteration_errors.append(max_error)
+            
+            if self._save_iteration and self._iteration_output is not None:
+                # Tuple names become MultiIndex columns in to_dataframe()
+                self._iteration_output(
+                    self,
+                    name=(
+                        motion.description,
+                        profile.description,
+                        self.name,
+                        iteration + 1,
+                    ),
+                )
+
+            if max_error < self.tolerance and iteration >= 1:
+                break
+
+            # Break, if the strains were limited the last two iterations.
+            if limited_strains:
+                if limited_iter == (iteration - 1):
+                    raise RuntimeError("Strain limit exceeded.")
+                else:
+                    limited_iter = iteration
+
+            iteration += 1
+
 
     @property
     def name(self):
-        return f"FDM-{self.method}"
+        if self._description == None:
+            if self.freq_shift == 1:
+                return f"FDM-{self.method}"
+            return f"FDM-{self.method}-eta{self.freq_shift:g}"
+        else:
+            return self._description
 
     @property
     def method(self):
         return self._method
+
+    @property
+    def freq_shift(self):
+        return self._freq_shift
 
     def _estimate_strains(self):
         """Estimate the strains by running an EQL site response.
@@ -948,18 +1161,21 @@ class FrequencyDependentEqlCalculator(EquivalentLinearCalculator):
         eql = EquivalentLinearCalculator(
             strain_ratio=self.strain_ratio,
             strain_limit=self.strain_limit,
+            max_iterations=self.max_iterations,
+            tolerance=self.tolerance
         )
         eql(self._motion, self._profile, self._loc_input)
 
-    def _calc_strain(self, loc_input, loc_layer, motion, *args):
+    def _calc_strain(self, loc_input, loc_layer, motion, strain_max):
         freqs = np.array(motion.freqs)
         strain_tf = self.calc_strain_tf(loc_input, loc_layer)
         strain_fas = np.abs(strain_tf * motion.fourier_amps)
         # Maximum strain in the time domain modified by the effective strain
         # ratio
-        strain_eff = self.strain_ratio * motion.calc_peak(strain_tf)
+        strain_eff = self.strain_ratio * strain_max
 
         if self._method == "ka02":
+            unprocessed_strain = strain_fas.copy()
             # Equation (8)
             freq_avg = np.trapezoid(freqs * strain_fas, x=freqs) / np.trapezoid(
                 strain_fas, x=freqs
@@ -972,7 +1188,7 @@ class FrequencyDependentEqlCalculator(EquivalentLinearCalculator):
             strain_avg = np.trapezoid(strain_fas[mask], x=freqs[mask]) / freq_avg
 
             # Normalize the frequency and strain by the average values
-            freqs /= freq_avg
+            freqs = freqs / freq_avg
             strain_fas /= strain_avg
 
             # Fit the smoothed model at frequencies greater than the average
@@ -986,19 +1202,780 @@ class FrequencyDependentEqlCalculator(EquivalentLinearCalculator):
                 / np.maximum(np.finfo(float).eps, np.power(freqs, b)),
             )
             strains = strain_eff * shape
+
+        elif self._method == "ka02_hard_switch":
+            unprocessed_strain = strain_fas.copy()
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas, x=freqs) / np.trapezoid(
+                strain_fas, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas[mask], x=freqs[mask]) / freq_avg
+
+            # Normalize the frequency and strain by the average values
+            freqs = freqs / freq_avg
+            strain_fas /= strain_avg
+
+            # Fit the smoothed model at frequencies greater than the average
+            A = np.c_[-freqs[~mask], -np.log(freqs[~mask])]
+            a, b = np.linalg.lstsq(A, np.log(strain_fas[~mask]), rcond=None)[0]
+            # Equation (10) as published: constant below the average frequency,
+            # fitted curve above it (steps down by exp(-a) at the average
+            # frequency). The eps guard avoids dividing by zero at f = 0.
+            curve = np.exp(-a * freqs) / np.maximum(
+                np.finfo(float).eps, np.power(freqs, b)
+            )
+            shape = np.where(mask, 1.0, np.minimum(1, curve))
+
+            strains = strain_eff * shape
+
         elif self._method.startswith("ko:"):
-            if self._smoother is None or not self._smoother.freqs_match(motion.freqs):
-                bandwidth = float(self._method[3:])
-                self._smoother = pykooh.CachedSmoother(
-                    motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
-                )
+            unprocessed_strain = strain_fas.copy()
+            bandwidth = float(self._method.split(":", 1)[1])
+            if bandwidth == 0:
+                # No smoothing; only the running maximum below is applied
+                strain_fas_sm = strain_fas
+            else:
+                if self._smoother is None or not self._smoother.freqs_match(
+                    motion.freqs
+                ):
+                    self._smoother = pykooh.CachedSmoother(
+                        motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
+                    )
 
-            # Konno-Omachi smoothing
-            strain_fas_sm = self._smoother(strain_fas)
+                # Konno-Omachi smoothing
+                strain_fas_sm = self._smoother(strain_fas)
             strains = strain_eff * strain_fas_sm / np.max(strain_fas_sm)
-
             strains[::-1] = np.maximum.accumulate(strains[::-1])
-        else:
+
+        elif self._method.startswith("ko_smooth_after_ka02_hard_switch:"):
+            unprocessed_strain = strain_fas.copy()
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas, x=freqs) / np.trapezoid(
+                strain_fas, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas[mask], x=freqs[mask]) / freq_avg
+
+            # Normalize the frequency and strain by the average values
+            freqs = freqs / freq_avg
+            strain_fas /= strain_avg
+
+            # Konno-Omachi smoothing block
+            bandwidth = float(self._method.split(":", 1)[1])
+            if bandwidth == 0:
+                # No smoothing; only the running maximum below is applied
+                strain_fas_sm = strain_fas
+            else:
+                if self._smoother is None or not self._smoother.freqs_match(
+                    motion.freqs
+                ):
+                    self._smoother = pykooh.CachedSmoother(
+                        motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
+                    )
+
+                # Konno-Omachi smoothing
+                strain_fas_sm = self._smoother(strain_fas)
+
+            shape = strain_fas_sm
+            shape[mask] = 1.0
+            
+            strains = strain_eff * shape
+
+        elif self._method.startswith("ko_smooth_after_ka02:"):
+            unprocessed_strain = strain_fas.copy()
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas, x=freqs) / np.trapezoid(
+                strain_fas, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas[mask], x=freqs[mask]) / freq_avg
+
+            # Normalize the frequency and strain by the average values
+            freqs = freqs / freq_avg
+            strain_fas /= strain_avg
+
+            # Konno-Omachi smoothing block
+            bandwidth = float(self._method.split(":", 1)[1])
+            if bandwidth == 0:
+                # No smoothing; only the running maximum below is applied
+                strain_fas_sm = strain_fas
+            else:
+                if self._smoother is None or not self._smoother.freqs_match(
+                    motion.freqs
+                ):
+                    self._smoother = pykooh.CachedSmoother(
+                        motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
+                    )
+
+                # Konno-Omachi smoothing
+                strain_fas_sm = self._smoother(strain_fas)
+
+            shape = np.minimum(1,strain_fas_sm)
+
+            shape[mask] = 1.0
+            
+            strains = strain_eff * shape
+
+        elif self._method.startswith("ko_smooth_before_ka02_hard_switch:"):
+            unprocessed_strain = strain_fas.copy()
+            # Konno-Omachi smoothing block
+            bandwidth = float(self._method.split(":", 1)[1])
+            if bandwidth == 0:
+                # No smoothing; only the running maximum below is applied
+                strain_fas_sm = strain_fas
+            else:
+                if self._smoother is None or not self._smoother.freqs_match(
+                    motion.freqs
+                ):
+                    self._smoother = pykooh.CachedSmoother(
+                        motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
+                    )
+
+                # Konno-Omachi smoothing
+                strain_fas_sm = self._smoother(strain_fas)
+            
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas_sm, x=freqs) / np.trapezoid(
+                strain_fas_sm, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas_sm[mask], x=freqs[mask]) / freq_avg
+
+            # Normalize the frequency and strain by the average values
+            freqs = freqs / freq_avg
+            strain_fas_sm /= strain_avg
+    
+            shape = strain_fas_sm
+            shape[mask] = 1.0
+
+            strains = strain_eff * shape
+
+        elif self._method.startswith("ko_smooth_before_ka02:"):
+            unprocessed_strain = strain_fas.copy()
+            # Konno-Omachi smoothing block
+            bandwidth = float(self._method.split(":", 1)[1])
+            if bandwidth == 0:
+                # No smoothing; only the running maximum below is applied
+                strain_fas_sm = strain_fas
+            else:
+                if self._smoother is None or not self._smoother.freqs_match(
+                    motion.freqs
+                ):
+                    self._smoother = pykooh.CachedSmoother(
+                        motion.freqs, motion.freqs, bandwidth=bandwidth, normalize=True
+                    )
+
+                # Konno-Omachi smoothing
+                strain_fas_sm = self._smoother(strain_fas)
+            
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas_sm, x=freqs) / np.trapezoid(
+                strain_fas_sm, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas_sm[mask], x=freqs[mask]) / freq_avg
+
+            # Normalize the frequency and strain by the average values
+            freqs = freqs / freq_avg
+            strain_fas_sm /= strain_avg
+    
+            shape = np.minimum(1,strain_fas_sm)
+            shape[mask] = 1.0
+
+            strains = strain_eff * shape
+            
+        elif self.method == 'zr15':
+            unprocessed_strain = strain_fas.copy()
             strains = strain_eff * strain_fas / np.max(strain_fas)
 
-        return strains
+        else:
+            unprocessed_strain = strain_fas.copy()
+            strains=strain_fas
+
+        if self._freq_shift != 1:
+            # Evaluate the strain spectrum at f / eta. Shifted frequencies below
+            # the first frequency take the strain at the first frequency.
+            freqs = np.asarray(motion.freqs)
+            strains = np.interp(freqs / self._freq_shift, freqs, strains)
+
+        return strains,unprocessed_strain
+
+class NewFrequencyDependentEqlCalculator(EquivalentLinearCalculator):
+    """Class for performing equivalent-linear elastic site response with frequency-
+    dependent modulii and damping without iteration
+
+    Parameters
+    ----------
+    description:
+        Description of the analysis method used. Will be used for exporting
+        to excel. 
+        
+    normalization: string, default = strain_max
+        Choose between normalization by strain_max or strain_0
+
+    splicing_Method: string, default = None
+        Choose what method you want strain_norm to be spliced onto strain_fas
+        a)None: Don't adjust the strain_fas. strain_fas after normalization is not forced
+        to be less than 1. 
+        b)Maximum_1: 
+        c)Last_Intersect_before_freq_avg:
+        d)Closest_Intersect:
+
+    smoothing: string, default = None
+        Choose between 
+        1) no smoothing
+        2) smoothing before calculating freq_avg and strain_0. ex. before:30,
+        30 is the bandwidth
+        3) smoothing after calculating freq_avg and strain_0. Ex. after:30,
+        30 is the bandwidth
+    strain_ratio: float, default=1.00
+        ratio between the maximum strain and effective strain used to compute
+        strain compatible properties. There is not clear guidance the use of
+        the effective strain ratio. For the `ka02` the recommended value is
+        0.65 -- or consistent with an EQL approach. For `zr15` and `ko:##`, there is no
+        clear guidance but a value of 1.0 might make sense.
+    tolerance: float, default=1.0
+        tolerance in the iterative properties, which would cause the iterative
+        process to terminate.
+    strain_limit: float, default=0.05
+        Limit of strain in calculations. If this strain is exceed, the
+        iterative calculation is ended.
+    freq_shift: float, default=1.0
+        frequency-shift parameter (eta >= 1). The strain at frequency f is
+        taken from the normalized strain spectrum at f / eta, which stretches
+        the strain spectrum toward higher frequencies and delays the elastic
+        recovery. A value of 1 gives the unshifted spectrum and large values
+        approach the frequency-independent EQL behavior. Calibrated against
+        KiK-net nonlinearity indices for `ko:20`, an optimal value of about
+        2.15 was found [2]_.
+
+    References
+    ----------
+    .. [1] Kausel, E., & Assimaki, D. (2002). Seismic simulation of inelastic
+        soils via frequency-dependent moduli and damping. Journal of
+        Engineering Mechanics, 128(1), 34-47.
+    .. [2] Kottke, A. (2025). Frequency-Dependent Nonlinear Site Response:
+        KiK-net Characterization and Calibration of the FDM-KO Model.
+    """
+
+    def __init__(
+        self,
+        description: str|None=None,
+        normalization: str|None = 'strain_max',
+        splicing_method: str|None = 'Last_Intersect_before_freq_avg',
+        running_max=True,
+        smooth: str|None = None,
+        strain_ratio: float = 0.65,
+        tolerance: float = 1.0,
+        max_iterations: int = 15,
+        error_type = 'Relative',
+        iterative_params = None,
+        strain_limit: float | None = 0.05,
+        freq_shift: float = 1.0,
+        save_iteration = False,
+        iteration_output: None | OutputCollection = None
+    ):
+        """Initialize the class."""
+        super().__init__(description=description,
+                         strain_ratio=strain_ratio, 
+                         tolerance = tolerance, 
+                         max_iterations = max_iterations, 
+                         error_type=error_type,
+                         iterative_params=iterative_params,
+                         strain_limit = strain_limit,
+                         save_iteration = save_iteration,
+                         iteration_output = iteration_output)
+
+        if freq_shift < 1:
+            raise ValueError("freq_shift must be greater than or equal to 1.")
+
+        splicing_methods = (
+            None,
+            "Maximum_1",
+            "Last_Intersect_before_freq_avg",
+            "Closest_Intersect",
+        )
+        if splicing_method not in splicing_methods:
+            raise ValueError(
+                f"Unknown splicing_method: {splicing_method!r}. "
+                f"Choose from {splicing_methods}."
+            )
+
+        self._normalization = normalization
+        self._splicing_method = splicing_method
+        self._freq_shift = freq_shift
+        self._description = description
+        self._smooth_when = None
+        self._bandwidth = None
+        self._smoother = None
+        self._running_max = running_max
+        if smooth is not None:
+            self._smooth_when = smooth.split(":", 1)[0]
+            self._bandwidth = float(smooth.split(":", 1)[1])
+
+    def __call__(
+        self,
+        motion: Motion,
+        profile: Profile,
+        loc_input: Location,
+        reset_layers=True,
+        **kwds,
+    ):
+        """Perform the wave propagation.
+
+        Parameters
+        ----------
+        motion: :class:`~.base.motion.Motion`
+            Input motion.
+
+        profile: :class:`~.base.site.Profile`
+            Site profile.
+
+        loc_input: :class:`~.base.site.Location`
+            Location of the input motion.
+        """
+        super().__call__(
+                       motion, 
+                       profile, 
+                       loc_input, 
+                       reset_layers=reset_layers, 
+                       **kwds)
+
+        for index, layer in enumerate(profile[:-1]):
+            loc_layer = Location(index, layer, "within", layer.thickness / 2)
+
+            # Compute the maximum strain, then the representative strain(s)
+            # within the layer. FDM will provide a vector of strains.
+            layer.strain_max = self._calc_strain_max(loc_input, loc_layer, motion)
+            strain,unsmoothed_strain = self._calc_strain_FDM(
+                loc_input, loc_layer, motion, layer.strain_max
+            )
+            layer.freqs = motion.freqs
+            layer.strain = strain
+            layer.unsmoothed_strain = unsmoothed_strain
+
+        self._calc_waves(motion.angular_freqs, profile)
+            
+    @property
+    def name(self):
+        if self._description is not None:
+            return self._description
+
+        if self._smooth_when is None:
+            smoothing = "no_smoothing"
+        else:
+            smoothing = f"smoothing_{self._smooth_when}"
+
+        name = f"FDM-{smoothing}-{self._normalization}-{self._splicing_method}"
+        if self._running_max:
+            name += "-running_max"
+        if self.freq_shift != 1:
+            name += f"-eta{self.freq_shift:g}"
+        return name
+
+    @property
+    def freq_shift(self):
+        return self._freq_shift
+
+    def _calc_strain_FDM(self, loc_input, loc_layer, motion, strain_max):
+        freqs = np.array(motion.freqs)
+        strain_tf = self.calc_strain_tf(loc_input, loc_layer)
+        strain_fas = np.abs(strain_tf * motion.fourier_amps)
+        # Maximum strain in the time domain modified by the effective strain
+        # ratio
+        strain_eff = self.strain_ratio * strain_max
+        unprocessed_strain = strain_fas.copy()
+
+        if self._normalization == "strain_max":
+
+            strains = strain_eff * strain_fas / np.max(strain_fas)
+        
+        elif self._normalization == "strain_0":
+
+            if self._smooth_when == 'before' and self._bandwidth is not None:
+                self._smoother = pykooh.CachedSmoother(
+                    motion.freqs, motion.freqs, bandwidth=self._bandwidth, normalize=True
+                )
+
+                # Konno-Ohmachi smoothing
+                strain_fas = self._smoother(strain_fas)
+
+            # Equation (8)
+            freq_avg = np.trapezoid(freqs * strain_fas, x=freqs) / np.trapezoid(
+                strain_fas, x=freqs
+            )
+
+            # Find the average strain at frequencies less than the average
+            # frequency
+            # Equation (8)
+            mask = freqs < freq_avg
+            strain_avg = np.trapezoid(strain_fas[mask], x=freqs[mask]) / freq_avg
+
+            if self._splicing_method == None:
+                shape = strain_fas/strain_avg
+                strains= strain_eff*shape
+
+            elif self._splicing_method == "Maximum_1":
+                shape = np.minimum(1, strain_fas/strain_avg)
+                strains= strain_eff*shape
+
+            elif self._splicing_method == "Last_Intersect_before_freq_avg":
+                before_freq_avg_mask = freqs <= freq_avg
+                shape = strain_fas/strain_avg
+                # Going back from freq_avg, find the first place where
+                # strain_fas crosses strain_avg (shape crosses 1), and splice
+                # at whichever side of that crossing is closer to strain_avg
+                diff = shape[before_freq_avg_mask] - 1
+                crossings = np.flatnonzero(np.diff(diff >= 0))
+                if crossings.size > 0:
+                    splice_index = crossings[-1]
+                    if abs(diff[splice_index + 1]) < abs(diff[splice_index]):
+                        splice_index += 1
+                else:
+                    # Never crosses: use the closest point
+                    splice_index = np.argmin(np.abs(diff))
+                shape[0:splice_index] = 1
+                strains = strain_eff*shape
+
+            elif self._splicing_method == "Closest_Intersect":
+                shape = strain_fas/strain_avg
+                diff = shape - 1
+                crossings = np.flatnonzero(np.diff(diff >= 0))
+                if crossings.size > 0:
+                    splice_index = crossings[np.argmin(np.abs(freqs[crossings] - freq_avg))]
+                else:
+                    # Never falls through 1: use the closest point
+                    splice_index = np.argmin(np.abs(shape - 1))
+                shape[:splice_index + 1] = 1
+                strains = strain_eff*shape
+            
+            else:
+                raise ValueError(f"Unknown splicing Method: {self._splicing_method}")
+
+            if self._smooth_when == 'after' and self._bandwidth is not None:
+                self._smoother = pykooh.CachedSmoother(
+                    motion.freqs, motion.freqs, bandwidth=self._bandwidth, normalize=True
+                )
+
+                # Konno-Ohmachi smoothing
+                strains = self._smoother(strains)
+        else:
+            raise ValueError(f"Unknown normalization: {self._normalization}")
+        
+        if self._running_max == True:
+            strains[::-1] = np.maximum.accumulate(strains[::-1])
+            
+        if self._freq_shift != 1:
+            # Evaluate the strain spectrum at f / eta. Shifted frequencies below
+            # the first frequency take the strain at the first frequency.
+            strains = np.interp(freqs / self._freq_shift, freqs, strains)
+
+        return strains,unprocessed_strain
+
+class KappaCorrectedEquivalentLinearCalculator(EquivalentLinearCalculator):
+    """Equivalent-linear site response matched to a target surface kappa.
+
+    Each iteration, kappa is fit to the Fourier amplitudes at the ground surface
+    and the minimum damping of the soil layers is shifted by a uniform offset so
+    that the surface kappa approaches the target. Because the damping offset
+    enters the strain-compatible properties, the strains are consistent with the
+    kappa corrected motion. From kappa = sum(2 D h / Vs), the offset required to
+    change kappa by delta_kappa is::
+
+        delta_D = delta_kappa / sum(2 h / Vs)
+
+    where Vs is the strain-compatible shear-wave velocity. The specified minimum
+    damping of the layers is restored after the calculation, while the
+    strain-compatible damping retains the offset.
+    """
+
+    def __init__(
+        self,
+        description: str|None=None,
+        kappa_target = 0.039,
+        freqs_range_for_kappa=DEFAULT_KAPPA_FREQS,
+        kappa_ko_bandwidth=None,
+        strain_ratio=0.65,
+        tolerance=1.0,
+        max_iterations=15,
+        error_type = 'Relative',
+        iterative_params = None,
+        strain_limit: float | None = 0.05,
+        save_iteration = False,
+        iteration_output: None | OutputCollection = None
+    ):
+        """Initialize the class.
+
+        Parameters
+        ----------
+        kappa_target: float
+            Target kappa (sec) of the surface motion.
+
+        freqs_range_for_kappa: array_like, default=DEFAULT_KAPPA_FREQS
+            Frequencies (Hz) over which kappa is fit.
+
+        ko_bandwidth: float, optional
+            Konno-Omachi bandwidth used to smooth the input Fourier amplitudes
+            of time series motions prior to the kappa fit.
+
+        See :class:`EquivalentLinearCalculator` for the remaining parameters.
+        """
+        super().__init__(description = description,
+                         strain_ratio = strain_ratio, 
+                         tolerance = tolerance, 
+                         max_iterations=max_iterations, 
+                         error_type = error_type,
+                         iterative_params = iterative_params,
+                         strain_limit =strain_limit,
+                         save_iteration=save_iteration,
+                         iteration_output=iteration_output)
+
+        self._kappa_target = kappa_target
+        self._freqs_range = np.asarray(freqs_range_for_kappa)
+        self._kappa_ko_bandwidth = kappa_ko_bandwidth
+        self._kappa = None
+        self._delta_kappa = 0.0
+        self._description=description
+        
+    def __call__(
+        self,
+        motion: Motion,
+        profile: Profile,
+        loc_input: Location,
+        reset_layers=True,
+        **kwds,
+    ):
+        super().__call__(
+                motion, 
+                profile, 
+                loc_input, 
+                reset_layers=reset_layers, 
+                **kwds
+        )
+
+        surface_tf = self.calc_accel_tf(loc_input,profile.location('outcrop',index=0))
+        surface_fas = np.abs(surface_tf * motion.fourier_amps)
+        if self._kappa_ko_bandwidth is not None:
+            surface_fas = pykooh.smooth(self.freqs_range,motion.freqs,surface_fas,self.kappa_ko_bandwidth)
+        else:
+            surface_fas = np.interp(self.freqs_range, motion.freqs, surface_fas)
+
+        self._kappa,_ = _fit_kappa(self.freqs_range,surface_fas)
+        self._delta_kappa = self.kappa_target - self._kappa
+
+    @property
+    def name(self):
+        if self._description == None:
+            return "EQL-K-COR"
+        else:
+            return self._description
+
+
+    @property
+    def kappa_target(self):
+        """Target kappa (sec) of the surface motion."""
+        return self._kappa_target
+
+    @property
+    def freqs_range(self):
+        """Frequencies (Hz) over which kappa is fit."""
+        return self._freqs_range
+    
+    @property
+    def kappa_ko_bandwidth(self):
+        return self._kappa_ko_bandwidth
+
+    @property
+    def kappa(self):
+        """Kappa (sec) fit to the surface motion in the last iteration."""
+        return self._kappa
+    
+    @property
+    def delta_kappa(self):
+        return self._delta_kappa
+
+    def kappa_correction(self,freqs):
+        return np.exp(-np.pi * self.delta_kappa * freqs)
+    
+import collections.abc
+
+
+def _memory_status():
+    """Return (available_GB, total_GB, fraction_available), or None without psutil."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    mem = psutil.virtual_memory()
+    return mem.available / 2**30, mem.total / 2**30, mem.available / mem.total
+
+
+def _wait_with_memory_watch(fut, state, low_fraction=0.05, poll=2.0):
+    """Wait on a future, warning once if system memory runs low."""
+    while True:
+        try:
+            return fut.result(timeout=poll)
+        except FuturesTimeout:
+            status = _memory_status()
+            if status is None:
+                return fut.result()
+            avail, total, frac = status
+            if frac < low_fraction and not state.get("warned"):
+                state["warned"] = True
+                warnings.warn(
+                    f"Low system memory: {avail:.1f} of {total:.1f} GB available "
+                    f"({frac:.0%}). Workers may be killed; consider reducing n_cores.",
+                    ResourceWarning,
+                    stacklevel=3,
+                )
+
+
+def _run_task(calc, m, p, loc_input, reset_layers, kwds, output):
+    # Runs in a worker process: every argument is a private, pickled copy.
+    loc = loc_input(p) if callable(loc_input) else loc_input
+    calc(m, p, loc, reset_layers=reset_layers, **kwds)
+    output(calc, name=(m.description, p.description, calc.name))
+    return output, getattr(calc, "iteration_output", None)
+
+
+@contextlib.contextmanager
+def _single_threaded_blas():
+    """Keep each worker's numpy on one thread so workers don't compete."""
+    names = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+    saved = {name: os.environ.get(name) for name in names}
+    for name in names:
+        os.environ.setdefault(name, "1")
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@contextlib.contextmanager
+def _process_pool(n_cores):
+    """ProcessPoolExecutor that stops promptly on an error or interrupt.
+
+    The default exit waits for every queued task to finish, which keeps a
+    Jupyter kernel busy (and unable to restart) long after a failure. Here
+    pending tasks are cancelled and the workers are terminated instead.
+    """
+    ex = ProcessPoolExecutor(max_workers=n_cores)
+    try:
+        yield ex
+    except BaseException:
+        procs = list((getattr(ex, "_processes", None) or {}).values())
+        ex.shutdown(wait=False, cancel_futures=True)
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in procs:
+            proc.join(timeout=5)
+        raise
+    else:
+        ex.shutdown(wait=True)
+
+
+class Calculator_Suite(collections.abc.Collection):
+    def __init__(self, calculators):
+        super().__init__()
+        self.calculators = calculators
+    
+    def __iter__(self):
+        return iter(self.calculators)
+
+    def __contains__(self, value):
+        return value in self.calculators
+
+    def __len__(self):
+        return len(self.calculators)
+
+    def __getitem__(self, key):
+        return self.calculators[key]
+
+    def __call__(self, motion, profile, loc_input, output, reset_layers=True, **kwds):
+        n_cores = kwds.pop("n_cores", 1)
+        motions = motion if isinstance(motion, Motion_Collection) else [motion]
+        profiles = profile if isinstance(profile, Profile_Collection) else [profile]
+
+        if not isinstance(output, (Output, OutputCollection)):
+            raise TypeError(f"Expected a Output object, got {type(output).__name__}")
+        for m in motions:
+            if not isinstance(m, (Motion, pyrvt.motions.RvtMotion)):
+                raise TypeError(f"Expected a Motion object, got {type(m).__name__}")
+        for p in profiles:
+            if not isinstance(p, Profile):
+                raise TypeError(f"Expected a Profile, got {type(p).__name__}")
+
+        pairs = [(m, p) for m in motions for p in profiles]
+
+        if n_cores == 1:
+            for m, p in pairs:
+                loc = loc_input(p) if callable(loc_input) else loc_input
+                for calc in self:
+                    calc(m, p, loc, reset_layers=reset_layers, **kwds)
+                    output(calc, name=(m.description, p.description, calc.name))
+            return
+
+        # One task per calculator, so slow runs (e.g. EQL on a strong motion)
+        # are spread across workers. Each task gets its own empty outputs,
+        # which are merged back in the original order.
+        tasks = []
+        for m, p in pairs:
+            for calc in self:
+                task_calc = copy.copy(calc)
+                # Drop the previous run's inputs so they aren't pickled
+                task_calc._motion = task_calc._profile = task_calc._loc_input = None
+                if getattr(calc, "iteration_output", None) is not None:
+                    task_calc._iteration_output = calc.iteration_output.empty_copy()
+                tasks.append((calc, task_calc, m, p))
+        empty_output = output.empty_copy()
+
+        with _single_threaded_blas(), _process_pool(n_cores) as ex:
+            futures = [
+                ex.submit(_run_task, task_calc, m, p, loc_input, reset_layers, kwds, empty_output)
+                for _, task_calc, m, p in tasks
+            ]
+            mem_state = {}
+            try:
+                for (calc, _, _, _), fut in zip(tasks, futures):
+                    task_output, iteration_output = _wait_with_memory_watch(fut, mem_state)
+                    output.merge(task_output)
+                    if iteration_output is not None:
+                        calc.iteration_output.merge(iteration_output)
+            except BrokenProcessPool as err:
+                status = _memory_status()
+                mem_msg = (
+                    f" System memory now: {status[0]:.1f} of {status[1]:.1f} GB available."
+                    if status else ""
+                )
+                raise RuntimeError(
+                    f"A worker process was terminated abruptly (n_cores={n_cores}, "
+                    f"{len(tasks)} tasks). This is most often caused by running out "
+                    f"of memory. Try a smaller n_cores, or fewer motions/profiles "
+                    f"per call.{mem_msg}"
+                ) from err

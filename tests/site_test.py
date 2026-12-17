@@ -23,7 +23,7 @@ import pytest
 import scipy.constants
 from numpy.testing import assert_allclose
 
-from pystrata import site
+from pystrata import propagation, site
 
 from . import FPATH_DATA
 
@@ -295,6 +295,45 @@ def test_soil_type_iterative():
     assert_allclose(layer.strain, strain)
     assert_allclose(layer.shear_mod, 0.5 * layer.initial_shear_mod)
     assert_allclose(layer.damping, 0.05)
+
+
+@pytest.mark.parametrize("strain", [0.001, np.array([0.001, 0.002])])
+@pytest.mark.parametrize("nonlinear", [False, True])
+def test_calculator_controls_iteration_tracking(strain, nonlinear):
+    soil = site.SoilType("", 18.0, None, 0.02)
+    if nonlinear:
+        soil.mod_reduc = site.ModulusReductionCurve("", [0.0001, 0.01], [1, 0])
+        soil.damping = site.DampingCurve("", [0.0001, 0.01], [0.02, 0.10])
+    layer = site.Layer(soil, 2.0, 500.0)
+    profile = site.Profile([layer])
+    layer.strain = strain
+    expected = (layer.strain, layer.shear_mod, layer.damping)
+    assert not isinstance(layer._shear_mod, site.IterativeValue)
+
+    eql = propagation.EquivalentLinearCalculator()
+    propagation.AbstractCalculator.__call__(
+        eql, None, profile, None, reset_layers=False
+    )
+    assert isinstance(layer._shear_mod, site.IterativeValue)
+    assert_allclose(layer.strain, expected[0])
+    assert_allclose(layer.shear_mod, expected[1])
+    assert_allclose(layer.damping, expected[2])
+    layer.strain = strain
+    assert_allclose(layer.max_error(), 0.0)
+    layer.reset()
+    layer.strain = strain
+    assert isinstance(layer._shear_mod, site.IterativeValue)
+    assert_allclose(layer._shear_mod.previous, layer.initial_shear_mod)
+
+    propagation.AbstractCalculator.__call__(
+        propagation.LinearElasticCalculator(), None, profile, None, reset_layers=False
+    )
+    assert not isinstance(layer._shear_mod, site.IterativeValue)
+    assert_allclose(layer.strain, expected[0])
+    assert_allclose(layer.shear_mod, expected[1])
+    assert_allclose(layer.damping, expected[2])
+    layer.strain = strain
+    assert layer.max_error() == 0.0
 
 
 with (FPATH_DATA / "kishida_2009.json").open() as fp:

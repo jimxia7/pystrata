@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import collections
+from collections.abc import Callable
 import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -248,7 +249,7 @@ class ModulusReductionCurve(NonlinearCurve):
 
     @property
     def _default_limits(self) -> tuple[float, float]:
-        return (0.001, 1)
+        return (0.000001, 1)
 
 
 class DampingCurve(NonlinearCurve):
@@ -1685,12 +1686,14 @@ class KishidaSoilType(SoilType):
         )
 
 
-# TODO: for nonlinear site response this class wouldn't be used. Better way
-# to do this? Maybe have the calculator create it?
 class IterativeValue:
+    """Track successive values for equivalent-linear convergence checks."""
+
     def __init__(self, value: float | npt.ArrayLike):
         self._value = value
         self._previous = 1e-9
+        # Frequencies of the values; set by the layer for frequency-dependent values
+        self.freqs = None
 
     @property
     def value(self) -> float | np.ndarray:
@@ -1709,7 +1712,75 @@ class IterativeValue:
     def relative_error(self) -> float:
         """The relative error, in percent, between the two iterations."""
         if np.all(self.value > 0):
-            err = 100.0 * np.max((self.previous - self.value) / self.value)
+            err = 100.0 * np.max(np.abs(self.previous - self.value) / self.value)
+        elif np.isclose(self.value, self.previous).all():
+            # When value is zero and close to previous
+            err = 0
+        else:
+            err = np.inf
+
+        return err
+
+    @property
+    def _weights(self):
+        """Frequencies used as weights, or None if the value is a scalar."""
+        if self.freqs is None or np.ndim(self.value) == 0:
+            return None
+        return self.freqs
+
+    @property
+    def RMSE(self) -> float:
+        """The RMSE between the two iterations."""
+        if np.all(self.value > 0):
+            err = np.sqrt(np.average((self.value - self.previous) ** 2))
+        elif np.isclose(self.value, self.previous).all():
+            # When value is zero and close to previous
+            err = 0
+        else:
+            err = np.inf
+
+        return err
+
+    @property
+    def RMSE_weighted(self) -> float:
+        """The frequency-weighted RMSE between the two iterations."""
+        if np.all(self.value > 0):
+            err = np.sqrt(
+                np.average((self.value - self.previous) ** 2, weights=self._weights)
+            )
+        elif np.isclose(self.value, self.previous).all():
+            # When value is zero and close to previous
+            err = 0
+        else:
+            err = np.inf
+
+        return err
+
+    @property
+    def RMSE_log(self) -> float:
+        """The RMSE of the natural log between the two iterations."""
+        if np.all(self.value > 0):
+            err = np.sqrt(
+                np.average((np.log(self.value) - np.log(self.previous)) ** 2)
+            )
+        elif np.isclose(self.value, self.previous).all():
+            # When value is zero and close to previous
+            err = 0
+        else:
+            err = np.inf
+
+        return err
+
+    @property
+    def RMSE_log_weighted(self) -> float:
+        """The frequency-weighted RMSE of the natural log between the two iterations."""
+        if np.all(self.value > 0):
+            err = np.sqrt(
+                np.average(
+                    (np.log(self.value) - np.log(self.previous)) ** 2,
+                    weights=self._weights,
+                )
+            )
         elif np.isclose(self.value, self.previous).all():
             # When value is zero and close to previous
             err = 0
@@ -1741,9 +1812,11 @@ class Layer:
         self._depth = 0
         self._stress_vert = 0
 
-        # Need to set the initial dynamic properties prior to reseeting the
-        # layer which creates the iterative values
+        # Set initial dynamic properties before resetting the layer.
         self._initial_shear_vel = shear_vel
+        self._iterative = False
+        # Frequencies of the motion; set by the calculator
+        self.freqs = None
 
         if damping_min is not None:
             self._damping_min = damping_min
@@ -1815,11 +1888,7 @@ class Layer:
     @property
     def damping(self) -> np.ndarray | float:
         """Strain-compatible damping."""
-        try:
-            value = self._damping.value
-        except AttributeError:
-            value = self._damping
-        return value
+        return self._damping.value if self._iterative else self._damping
 
     @property
     def initial_shear_mod(self) -> float:
@@ -1871,26 +1940,86 @@ class Layer:
         """Strain-compatible complex shear-wave velocity [m/s]."""
         return np.sqrt(self.comp_shear_mod / self.density)
 
+    def max_error(self,
+                  error_type = "Relative",
+                  iterative_parameter: list[str] | None = None) -> float:
+
+        if not self._iterative:
+            return 0.0
+
+        if iterative_parameter is None:
+            iterative_parameter = ["shear_mod", "damping"]
+
+        ERROR_TYPE_ATTRS = {"Relative": "relative_error",
+                            "RMSE": "RMSE",
+                            "RMSE Weighted": "RMSE_weighted",
+                            "RMSE Log": "RMSE_log",
+                            "RMSE Log Weighted": "RMSE_log_weighted"}
+
+        error_type_attr = ERROR_TYPE_ATTRS[error_type]
+
+        errors = []
+        for p in iterative_parameter:
+            value = getattr(self, f"_{p}")
+            # Used by the frequency-weighted error types
+            value.freqs = self.freqs
+            errors.append(getattr(value, error_type_attr))
+
+        return max(errors)
+
     @property
-    def max_error(self) -> float:
-        return max(self._shear_mod.relative_error, self._damping.relative_error)
+    def peak_strain_max_error(self) -> float:
+
+        if not self._iterative:
+            return 0.0
+        
+        assert isinstance(self._strain, IterativeValue)
+
+        errors = []
+        value = self._strain
+
+        current = np.max(np.asarray(self._strain.value))
+        previous = np.max(np.asarray(self._strain.previous))
+
+
+        if current > 0:
+            return 100.0 * abs(current - previous) / current
+        
+        return 0.0 if np.isclose(current, previous) else np.inf
+
+    def set_iterative(self, enabled: bool):
+        """Enable or disable convergence tracking without changing current values."""
+        if enabled == self._iterative:
+            return
+        if enabled:
+            self._shear_mod = IterativeValue(self._shear_mod)
+            self._shear_mod_reduc = IterativeValue(self._shear_mod_reduc)
+            self._damping = IterativeValue(self._damping)
+            self._strain = IterativeValue(self._strain)
+        else:
+            self._shear_mod = self._shear_mod.value
+            self._shear_mod_reduc = self._shear_mod_reduc.value
+            self._damping = self._damping.value
+            self._strain = self._strain.value
+        self._iterative = enabled
 
     def reset(self):
-        self._shear_mod = IterativeValue(self.initial_shear_mod)
-        self._damping = IterativeValue(self.damping_min)
+        """Restore initial properties, retaining the calculator's tracking mode."""
+        self._shear_mod = self.initial_shear_mod
+        self._shear_mod_reduc = 1.0
+        self._damping = self.damping_min
         # Use a small initial value
-        self._strain = IterativeValue(1e-6)
+        self._strain = 1e-6
+        if self._iterative:
+            self._iterative = False
+            self.set_iterative(True)
 
         self.strain_max = None
 
     @property
     def shear_mod(self) -> np.ndarray | float:
         """Strain-compatible shear modulus [kN//m²]."""
-        try:
-            value = self._shear_mod.value
-        except AttributeError:
-            value = self._shear_mod
-        return value
+        return self._shear_mod.value if self._iterative else self._shear_mod
 
     @property
     def shear_mod_reduc(self):
@@ -1913,12 +2042,7 @@ class Layer:
 
     @property
     def strain(self):
-        try:
-            value = self._strain.value
-        except AttributeError:
-            value = self._strain
-
-        return value
+        return self._strain.value if self._iterative else self._strain
 
     def _compute_damping(self, strain) -> float:
         """Compute layer-adjusted damping at the given strain.
@@ -1936,21 +2060,24 @@ class Layer:
 
     @strain.setter
     def strain(self, strain):
-        if self.soil_type.is_nonlinear:
-            self._strain.value = strain
-        else:
-            self._strain = strain
-
         # Update the shear modulus and damping
         try:
             mod_reduc = self.soil_type.mod_reduc(strain)
         except TypeError:
             mod_reduc = 1.0
 
-        self._shear_mod.value = self.initial_shear_mod * mod_reduc
-
-        # Update the damping value
-        self._damping.value = self._compute_damping(strain)
+        shear_mod = self.initial_shear_mod * mod_reduc
+        damping = self._compute_damping(strain)
+        if self._iterative:
+            self._strain.value = strain
+            self._shear_mod.value = shear_mod
+            self._shear_mod_reduc.value = mod_reduc
+            self._damping.value = damping
+        else:
+            self._strain = strain
+            self._shear_mod = shear_mod
+            self._shear_mod_reduc = mod_reduc
+            self._damping = damping
 
     @property
     def adjusted_damping_curve(self) -> np.recarray:
@@ -2006,6 +2133,19 @@ class Layer:
     def incr_site_atten(self):
         return (2 * self.damping_min * self._thickness) / self.initial_shear_vel
 
+    def implied_strength(self, strain=0.1):
+        """Implied shear strength [kPa] at a given strain [decimal].
+
+        Returns NaN for layers without a modulus-reduction curve (linear soil).
+        """
+        mod_reduc = self.soil_type.mod_reduc
+        if mod_reduc is None or not hasattr(mod_reduc, "strains"):
+            return np.nan
+
+        strains = np.asarray(mod_reduc.strains)
+        strength = self.initial_shear_mod * np.asarray(mod_reduc.values) * strains
+
+        return float(np.interp(np.log(strain), np.log(strains), strength))
 
 class Location:
     """Location within a profile."""
@@ -2048,15 +2188,20 @@ class Location:
 class Profile(collections.abc.Container):
     """Soil profile with an infinite halfspace at the base."""
 
-    def __init__(self, layers=None, wt_depth=0):
+    def __init__(self, layers=None, wt_depth=0,description=''):
         super().__init__()
+        self._description = description
         self.layers = layers or []
         self.wt_depth = wt_depth
         if layers:
             self.update_layers()
 
+    @property
+    def description(self) -> str:
+        return self._description
+    
     @classmethod
-    def from_dataframe(cls, df, wt_depth=0):
+    def from_dataframe(cls, df, wt_depth=0,description = ''):
         """Create a profile based on a table with columns:
         - thickness (m)
         - vel_shear (m)
@@ -2078,7 +2223,7 @@ class Profile(collections.abc.Container):
                     row["vel_shear"],
                 )
             )
-        return cls(layers, wt_depth)
+        return cls(layers, wt_depth,description = description)
 
     def to_dataframe(self):
         records = []
@@ -2110,7 +2255,7 @@ class Profile(collections.abc.Container):
 
     def copy(self):
         """Return a copy of the profile with new Layer instances."""
-        return Profile([layer.copy() for layer in self], self.wt_depth)
+        return Profile([layer.copy() for layer in self], self.wt_depth,self.description)
 
     def index(self, layer):
         return self.layers.index(layer)
@@ -2161,7 +2306,9 @@ class Profile(collections.abc.Container):
         self,
         max_freq: npt.ArrayLike = 50.0,
         wave_frac: npt.ArrayLike = 0.2,
-        nonlinear_only: bool = True,
+        description: None | str = None,
+        exclude_layer: None | int | str | list[int | str] | Callable = None,
+        nonlinear_only: bool = True
     ) -> Profile:
         """Subdivide the layers to capture strain variation.
 
@@ -2175,6 +2322,14 @@ class Profile(collections.abc.Container):
             Fraction of wavelength required. Typically 1/3 to 1/5. A scalar is
             applied to all layers; an array provides a value for each layer,
             excluding the halfspace.
+        description: str, optional
+            Description of the new profile. Defaults to this profile's
+            description.
+        exclude_layer: int, str, list, or callable, optional
+            Layers to leave undivided. Integers are layer indices (0 is the
+            top layer) and strings are matched against the soil type name;
+            a list may mix both. A callable is passed each :class:`Layer`
+            and should return ``True`` to exclude it.
         nonlinear_only: bool
             Only subdivide layers with nonlinear soil types.
 
@@ -2196,9 +2351,24 @@ class Profile(collections.abc.Container):
                 f"layers ({n_layers})"
             ) from err
 
+        if exclude_layer is None:
+            is_excluded = lambda i, layer: False  # noqa: E731
+        elif callable(exclude_layer):
+            is_excluded = lambda i, layer: exclude_layer(layer)  # noqa: E731
+        else:
+            if isinstance(exclude_layer, (str, int)):
+                exclude_layer = [exclude_layer]
+            indices = {i % n_layers for i in exclude_layer if isinstance(i, int)}
+            names = {n for n in exclude_layer if isinstance(n, str)}
+            is_excluded = lambda i, layer: (  # noqa: E731
+                i in indices or layer.soil_type.name in names
+            )
+
         layers = []
         for i, layer in enumerate(self[:-1]):
-            if not nonlinear_only or layer.soil_type.is_nonlinear:
+            if is_excluded(i, layer):
+                layers.append(layer)
+            elif not nonlinear_only or layer.soil_type.is_nonlinear:
                 opt_thickness = layer.shear_vel / max_freq[i] * wave_frac[i]
                 count = max(np.ceil(layer.thickness / opt_thickness).astype(int), 1)
                 thickness = layer.thickness / count
@@ -2217,7 +2387,11 @@ class Profile(collections.abc.Container):
         # Add the halfspace
         layers.append(self[-1])
 
-        return Profile(layers, wt_depth=self.wt_depth)
+        return Profile(
+            layers,
+            wt_depth=self.wt_depth,
+            description=self.description if description is None else description,
+        )
 
     def pore_pressure(self, depth):
         """Pore pressure at a given depth in [kN//m²].
@@ -2293,8 +2467,11 @@ class Profile(collections.abc.Container):
             i, depth_within = self.lookup_depth(depth)
             layer = self[i]
         elif index is not None and depth is None:
-            layer = self[index]
-            i = self.index(layer)
+            # Normalize the index directly. Looking it up with self.index(layer)
+            # returns the first *equal* layer, which is the wrong one when a
+            # layer has been subdivided into identical sublayers.
+            i = range(len(self.layers))[index]
+            layer = self[i]
             depth_within = 0
         else:
             raise NotImplementedError
@@ -2395,7 +2572,11 @@ class Profile(collections.abc.Container):
         if ax is None:
             _, ax = plt.subplots()
 
-        ax.step(getattr(self, prop), self.depth, where="pre", **plot_kwds)
+        values = getattr(self, prop)
+        if callable(values):
+            # max_error is a method rather than a property
+            values = values()
+        ax.step(values, self.depth, where="pre", **plot_kwds)
         ax.set(**axis_kwds)
 
         return ax
@@ -2420,9 +2601,15 @@ class Profile(collections.abc.Container):
     def thickness(self):
         return self._get_values("thickness")
 
+    def max_error(self, error_type="Relative", iterative_parameter=None):
+        """Maximum error of each layer. See :meth:`Layer.max_error`."""
+        return np.array(
+            [layer.max_error(error_type, iterative_parameter) for layer in self]
+        )
+
     @property
-    def max_error(self):
-        return self._get_values("max_error")
+    def peak_strain_max_error(self):
+        return self._get_values("peak_strain_max_error")
 
     @property
     def travel_time(self):
@@ -2458,3 +2645,25 @@ class Profile(collections.abc.Container):
 
     def _get_values(self, attr):
         return np.array([getattr(layer, attr) for layer in self])
+
+import collections.abc
+
+class Profile_Collection(collections.abc.Collection):
+    def __init__(self, profiles):
+        super().__init__()
+        self.profiles = profiles
+    
+    def __iter__(self):
+        return iter(self.profiles)
+
+    def __contains__(self, value):
+        return value in self.profiles
+
+    def __len__(self):
+        return len(self.profiles)
+
+    def __getitem__(self, key):
+        return self.profiles[key]
+
+def Input_Location(profile, wavefield = 'outcrop',depth = None,index=-1):
+    return profile.location(wavefield,depth=depth,index=index)

@@ -85,7 +85,7 @@ class WaveField(enum.Enum):
 
 
 class Motion:
-    def __init__(self, freqs=None):
+    def __init__(self, description="", freqs=None):
         object.__init__(self)
 
         self._freqs = None if freqs is None else np.array(freqs)
@@ -93,11 +93,22 @@ class Motion:
         self._pgv = None
         self._arias_intensity = None
         self._cav = None
+        self._description = description
 
     @property
-    def freqs(self):
+    def description(self) -> str:
+        return self._description
+    
+    @property
+    def freqs(self) -> np.ndarray:
+        if self._freqs is None:
+            raise ValueError("Frequencies have not been set.")
         return self._freqs
-
+    
+    @property
+    def fourier_amps(self) -> np.ndarray:
+        raise NotImplementedError
+    
     @property
     def angular_freqs(self):
         return 2 * np.pi * self.freqs
@@ -170,7 +181,7 @@ class TimeSeriesMotion(Motion):
             Length to use for the Fourier amplitude spectrum. If not provided, will be
             automatically computed to the next power of 2.
         """
-        Motion.__init__(self)
+        Motion.__init__(self, description=description)
 
         self._filename = filename
         self._description = description
@@ -200,12 +211,12 @@ class TimeSeriesMotion(Motion):
         return self._time_step * np.arange(self._accels.size)
 
     @property
-    def freqs(self):
+    def freqs(self) -> np.ndarray:
         
         """Return the frequencies."""
         if self._freqs is None:
             self._calc_fourier_spectrum()
-
+        assert self._freqs is not None
         return self._freqs
 
     @property
@@ -213,6 +224,8 @@ class TimeSeriesMotion(Motion):
         """Return the frequencies."""
         if self._fourier_amps is None:
             self._calc_fourier_spectrum()
+
+        assert self._fourier_amps is not None
 
         # Normalize the Fourier amplitude by the time step
         return self.time_step * self._fourier_amps
@@ -648,3 +661,22 @@ class SourceTheoryRvtMotion(pyrvt.motions.SourceTheoryMotion, Motion):
             disable_site_amp=disable_site_amp,
             **kwargs,
         )
+
+import collections.abc
+
+class Motion_Collection(collections.abc.Collection):
+    def __init__(self, motions):
+        super().__init__()
+        self.motions = motions
+    
+    def __iter__(self):
+        return iter(self.motions)
+
+    def __contains__(self, value):
+        return value in self.motions 
+
+    def __len__(self):
+        return len(self.motions)
+
+    def __getitem__(self, key):
+        return self.motions[key]

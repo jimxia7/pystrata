@@ -278,7 +278,7 @@ class ToroThicknessVariation:
         hsl = profile[-1]
         layers.append(site.Layer(hsl.soil_type, 0, hsl.initial_shear_vel))
 
-        varied = site.Profile(layers, profile.wt_depth)
+        varied = site.Profile(layers, profile.wt_depth,description=profile.description)
         return varied
 
 
@@ -317,7 +317,7 @@ class HalfSpaceDepthVariation:
 
         layers.append(half_space)
 
-        return site.Profile(layers, profile.wt_depth)
+        return site.Profile(layers, profile.wt_depth,description=profile.description)
 
 
 class LayerThicknessVariation:
@@ -930,7 +930,7 @@ class SoilTypeVariation:
         if not self.vary_bedrock:
             layers.append(profile[-1])
 
-        return site.Profile(layers, profile.wt_depth)
+        return site.Profile(layers, profile.wt_depth,description=profile.description)
 
     def _get_varied(self, randvar, mod_reduc, damping):
         raise NotImplementedError
