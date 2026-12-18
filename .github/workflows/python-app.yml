@@ -5,14 +5,16 @@ on: [push, pull_request]
 jobs:
     build:
         runs-on: ubuntu-latest
+        env:
+            CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
         strategy:
             matrix:
-                python-version: ["3.10", "3.11", "3.12"]
+                python-version: ["3.13", "3.14"]
 
         steps:
-            - uses: actions/checkout@v4.2.2
+            - uses: actions/checkout@v7.0.1
             - name: Install uv
-              uses: astral-sh/setup-uv@v4
+              uses: astral-sh/setup-uv@v9.0.0
               with:
                   version: "latest"
             - name: Set up Python ${{ matrix.python-version }}
@@ -23,9 +25,9 @@ jobs:
             - name: Lint with ruff
               run: |
                   uv run ruff check .
-            - name: Format check with black
+            - name: Format check with ruff
               run: |
-                  uv run black --check .
+                  uv run ruff format --check .
             - name: Install package
               run: |
                   uv pip install -e .
@@ -33,6 +35,8 @@ jobs:
               run: |
                   uv run pytest --cov-config=pyproject.toml --cov=pystrata --cov=tests --cov-report xml
             - name: Run codacy-coverage-reporter
+              # The token is not available to Dependabot or fork pull requests
+              if: ${{ env.CODACY_PROJECT_TOKEN != '' }}
               uses: codacy/codacy-coverage-reporter-action@v1.3.0
               with:
                   project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
