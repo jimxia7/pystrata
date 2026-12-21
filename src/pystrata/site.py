@@ -1780,11 +1780,6 @@ class Profile(collections.abc.Container):
         return self._get_values("peak_strain_max_error")
 
     @property
-    def max_error(self):
-        """Largest relative error of the iterated properties of each layer."""
-        return self._get_values("max_error")
-
-    @property
     def travel_time(self):
         """Travel time [s] through each layer."""
         return self._get_values("travel_time")

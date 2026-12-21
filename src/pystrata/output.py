@@ -19,8 +19,10 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+from __future__ import annotations
 import collections.abc
 import copy
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -38,7 +40,7 @@ except ImportError:
 
 import pykooh
 
-from .motion import TimeSeriesMotion, WaveField
+from .motion import TimeSeriesMotion, WaveField, fit_attenuation
 from .units import GRAVITY, convert_units
 
 
@@ -390,9 +392,6 @@ class Output:
         """Names of the realizations."""
         return self._names
 
-    def reset_all(self):
-        self._values = None
-
     def reset(self) -> None:
         """Clear the stored results."""
         self._names = []
@@ -447,7 +446,7 @@ class Output:
     def empty_copy(self):
         """Copy with the same settings but no results."""
         other = copy.copy(self)
-        other.reset_all()
+        other.reset()
         return other
 
     def merge(self, other):
@@ -943,7 +942,7 @@ class FourierAmplitudeSpectrumOutput(LocationBasedOutput):
         return self._refs
 
     @property
-    def ko_bandwidth(self) -> float:
+    def ko_bandwidth(self) -> float | None:
         """Konno-Ohmachi bandwidth; ``None`` if the spectrum is not smoothed."""
         return self._ko_bandwidth
 
@@ -1008,103 +1007,35 @@ class FourierComplexSpectrumOutput(LocationBasedOutput):
     def _modify_values(self, values):
         return values
 
-def _fit_kappa(freqs, amps):
-    """Fit kappa to the log of the Fourier amplitudes.
-
-    Parameters
-    ----------
-    freqs : array_like
-        frequencies (Hz) over which the fit is performed
-    amps : array_like
-        Fourier amplitudes at *freqs*. Complex amplitudes are reduced to their
-        magnitude prior to the fit.
-
-    Returns
-    -------
-    kappa : float
-        fit kappa (sec)
-    intercept : float
-        intercept of the fit in log-space
-    """
-    slope, intercept = np.polyfit(freqs, np.log(np.abs(amps)), 1)
-
-    return -slope / np.pi, intercept
-
-
-class KappaCorrectionMixin(Output):
-    """Parameters and math shared by the kappa corrected outputs.
-
-    The mixin is listed *before* the output that it modifies -- that is,
-    ``class Foo(KappaCorrectionMixin, BarOutput)`` -- so that its initializer
-    and correction hooks take precedence in the method resolution order. The
-    two kappa arguments are inserted after the references and the remaining
-    arguments are passed through to the output. :class:`Output` is only a base
-    so that the attributes provided by that output are resolvable; the mixin is
-    not used on its own.
-    """
-
-    # Provided by the output that the mixin is combined with
-    freqs: np.ndarray
-    ko_bandwidth: float | None
-
-    def __init__(self, refs, freqs_range_for_kappa, kappa_target, *args, **kwargs):
-        super().__init__(refs, *args, **kwargs)
-        self._freqs_range = freqs_range_for_kappa
-        self._kappa_target = kappa_target
-
-    @property
-    def freqs_range(self):
-        """Frequencies (Hz) over which kappa is fit."""
-        return self._freqs_range
-
-    @property
-    def kappa_target(self):
-        """Target kappa (sec) of the corrected output."""
-        return self._kappa_target
-
-    def _calc_correction(self, freqs, amps):
-        """Factor that shifts the fit kappa onto the target kappa.
-
-        Parameters
-        ----------
-        freqs : array_like
-            frequencies (Hz) at which the correction is computed
-        amps : array_like
-            Fourier amplitudes at :attr:`freqs_range` used for the kappa fit
-        """
-        kappa, _ = _fit_kappa(self.freqs_range, amps)
-        delta_kappa = self.kappa_target - kappa
-
-        return np.exp(-np.pi * delta_kappa * freqs)
-
-class KappaOutput(FourierAmplitudeSpectrumOutput):
-    abbrev = 'Kappa'
+class AttenuationOutput(FourierAmplitudeSpectrumOutput):
+    abbrev = 'Attenuation'
     ylabel = "Kappa"
-
-    def __init__(self, freqs_range, location, ko_bandwidth=None):
-        super().__init__(np.array(['Kappa']), location, ko_bandwidth)
-        self._freqs_range = freqs_range
-
-    @property
-    def freqs(self):
-        return self._freqs_range
-
+    
+    def __init__(self, min_freq, max_freq, location, ko_bandwidth=None):
+        super().__init__(np.logspace(np.log10(0.01),np.log10(100),1000), 
+                         location, 
+                         ko_bandwidth)
+        self._min_freq = min_freq
+        self._max_freq = max_freq
+        
     def _modify_values(self, values):
-        kappa, _ = _fit_kappa(self.freqs, values)
+        kappa,_,_,_ = fit_attenuation(self.freqs,
+                                      values,
+                                      self._min_freq,
+                                      self._max_freq)
 
         return np.array([kappa])
 
-class KappaFittedLineOutput(FourierAmplitudeSpectrumOutput):
-    abbrev = 'Kappa Line'
-    ylabel = "Kappa"
+    def to_dataframe(self):
+        """Return the results as a table with a column per realization."""
+        if not pd:
+            raise RuntimeError("Install `pandas` library.")
 
-    def __init__(self, freqs_range, location, ko_bandwidth=None):
-        super().__init__(freqs_range, location, ko_bandwidth)
+        columns = _make_columns(self.names)
+        
+        df = pd.DataFrame(self.values, index=np.array(['Kappa']), columns=columns)
+        return df
 
-    def _modify_values(self, values):
-        kappa, intercept = _fit_kappa(self.freqs, values)
-
-        return np.exp(-np.pi * kappa * self.freqs + intercept)
 
 class ResponseSpectrumOutput(LocationBasedOutput):
     abbrev = 'RS'
@@ -1277,8 +1208,8 @@ class StrainTransferFunctionOutput(RatioBasedOutput):
         self._ko_bandwidth = ko_bandwidth
         self._absolute = absolute
 
-    def __call__(self, calc, name=None):
-        Output.__call__(self, calc, name)
+    def __call__(self, calc, name=None,index: int | None = None):
+        Output.__call__(self, calc, name, index)
         # Locate position within the profile
         loc_in, loc_out = self._get_locations(calc)
         # Compute the response
@@ -1308,64 +1239,6 @@ class StrainTransferFunctionOutput(RatioBasedOutput):
     
     def _modify_tf(self, calc, values):
         return values
-
-class KappaCorrectedAccelTransferFunctionOutput(AccelTransferFunctionOutput):
-    abbrev = 'k cor TF'
-    def __init__(
-        self, 
-        refs,
-        freqs_range_for_kappa,
-        kappa_target,
-        location_in,
-        location_out,
-        ko_bandwidth=None, 
-        absolute=True
-    ):
-        super().__init__(refs,
-                         location_in,
-                         location_out,        
-                         ko_bandwidth, 
-                         absolute)
-        self._freqs_range = freqs_range_for_kappa
-        self._kappa_target = kappa_target
-
-    @property
-    def freqs_range(self):
-        return self._freqs_range
-
-    @property
-    def kappa_target(self):
-        return self._kappa_target
-
-    def _modify_tf(self, calc, values):
-        # values = FAS(loc_out) / FAS(loc_in). Kappa is fit to the actual FAS at
-        # loc_out and the correction is applied to the numerator only.
-        _, loc_out = self._get_locations(calc)
-        tf_out = np.abs(calc.calc_accel_tf(calc.loc_input, loc_out))
-
-        if not hasattr(calc.motion, "time_step"):
-            fas = tf_out * np.abs(calc.motion.fourier_amps)
-
-        else:
-            _, fas_in = _compute_fourier_spectrum(
-                calc.motion.time_step,
-                calc.motion._accels,
-                freqs=self.freqs_range,
-                ko_bandwidth=self.ko_bandwidth,
-            )
-            fas = np.interp(self.freqs_range, calc.motion.freqs, tf_out) * np.abs(fas_in)
-
-        if self.ko_bandwidth is None:
-            fas = np.interp(self.freqs_range, calc.motion.freqs, fas)
-        else:
-            fas = pykooh.smooth(
-                self.freqs_range, calc.motion.freqs, fas, self.ko_bandwidth
-            )
-
-        kappa, _ = _fit_kappa(self.freqs_range, fas)
-        delta_kappa = self.kappa_target - kappa
-
-        return np.exp(-np.pi * delta_kappa * self.freqs) * values
 
 class ResponseSpectrumRatioOutput(RatioBasedOutput):
     abbrev = 'RS Ratio'
@@ -1783,22 +1656,38 @@ class MaxStrainProfile(_LayerMidProfile):
 
 
 class DampingProfile(_LayerTopProfile):
-    """Damping [decimal] of each layer."""
+    """Damping [decimal] of each layer.
+    
+    for FDM, it is the max damping of each layer
+    
+    """
     abbrev = 'Damping Profile'
     xlabel = "Damping (dec)"
 
     def _layer_values(self, calc):
-        return [layer.damping for layer in calc.profile[:-1]]
+        Dampings = []
+        for layer in calc.profile[:-1]:
+            Dampings.append(np.max(layer.damping))
+    
+        return Dampings
 
 
 class ShearModReducProfile(_LayerTopProfile):
-    """Shear modulus reduction, :math:`G / G_{max}`, of each layer."""
+    """
+    Shear modulus reduction, :math:`G / G_{max}`, of each layer.
+    
+    for FDM, it is the max G / G_{max} of each layer
+    
+    """
     abbrev = 'Shear Mod Reduc Profile'
     xlabel = "G/Gmax"
 
     def _layer_values(self, calc):
-        return [layer.shear_mod_reduc for layer in calc.profile[:-1]]
+        Shear_Mod_Reduc = []
+        for layer in calc.profile[:-1]:
+            Shear_Mod_Reduc.append(np.max(layer.shear_mod_reduc))
 
+        return Shear_Mod_Reduc
 
 class InitialVelProfile(_LayerTopProfile):
     """Initial shear-wave velocity [m/s] of each layer."""
@@ -1838,7 +1727,6 @@ class CyclicStressRatioProfile(_LayerMidProfile):
             / layer.stress_vert(layer.thickness / 2, True)
             for layer in calc.profile[:-1]
         ]
-
 
 class MaxAccelProfile(_LayerTopProfile):
     """Maximum acceleration [g] with depth."""
@@ -2077,8 +1965,8 @@ class MaxErrorProfile(ProfileBasedOutput):
     xlabel = "Max. Error (%)"
     xscale = "linear"
 
-    def __call__(self, calc, name=None):
-        ProfileBasedOutput.__call__(self, calc, name)
+    def __call__(self, calc, name=None,index: int | None = None):
+        Output.__call__(self, calc, name,index)
 
         values = [layer.max_error() for layer in calc.profile[:-1]]
         self._add_values(values)

@@ -22,6 +22,7 @@
 """Classes used to define input motions."""
 
 from __future__ import annotations
+import collections.abc
 
 import enum
 import logging
@@ -550,26 +551,9 @@ class TimeSeriesMotion(Motion):
         else:
             n = fa_length
 
-    @property
-    def kappa(self):
-    
-        if self._kappa is None:
-            self._calc_kappa()
-            
-        return self._kappa
-
-    def _calc_kappa(self,
-                    freqs_range = DEFAULT_KAPPA_FREQS, 
-                    fa_length=None, 
-                    ko_bandwidth = None):
-        
-        _,fas = _compute_fourier_spectrum(
-            self.time_step,
-            self.accels,
-            freqs = freqs_range,
-            fa_length=fa_length,
-            ko_bandwidth=ko_bandwidth
-        )
+        self._fourier_amps = np.fft.rfft(self._accels, n)
+        freq_step = 1.0 / (2 * self._time_step * (n / 2))
+        self._freqs = freq_step * np.arange(1 + n / 2)
 
     def _calc_sdof_tf(self, osc_freq: float, damping: float = 0.05) -> np.ndarray:
         """Compute the transfer function for a single-degree-of-freedom oscillator.
@@ -875,3 +859,20 @@ class CompatibleRvtMotion(pyrvt.motions.CompatibleRvtMotion, Motion):
             peak_calculator=peak_calculator,
             calc_kwds=calc_kwds,
         )
+
+class Motion_Collection(collections.abc.Collection):
+    def __init__(self, motions):
+        super().__init__()
+        self.motions = motions
+    
+    def __iter__(self):
+        return iter(self.motions)
+
+    def __contains__(self, value):
+        return value in self.motions 
+
+    def __len__(self):
+        return len(self.motions)
+
+    def __getitem__(self, key):
+        return self.motions[key]
